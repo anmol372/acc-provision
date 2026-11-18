@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  CICD_COMMIT: ed481aacc481c16aeee26290120b7a08a8680c67
+  CICD_COMMIT: a378a7de1179c091684d265a74629db7c6d5f528
 
 jobs:
   run-unit-tests:
