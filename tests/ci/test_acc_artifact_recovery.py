@@ -1,7 +1,10 @@
 """Evaluate actual workflow expressions with cached producer outputs across reruns."""
 import hashlib
+import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 import yaml
 
@@ -78,5 +81,34 @@ class AccArtifactRecovery(unittest.TestCase):
             for step in self.jobs[job]['steps']:
                 if step.get('uses','').startswith('actions/upload-artifact@'):
                     self.assertFalse(step.get('with',{}).get('overwrite',False))
+
+    def test_refresh_does_not_download_candidate_package_bytes(self):
+        download = self.step('publish-status', 'Download prepared status bundle')
+        self.assertEqual(download['if'], "steps.status-route.outputs.kind == 'package'")
+        refresh = self.step('publish-status', 'Verify tag and prepare image-only status without publication credentials')
+        self.assertNotIn('env', refresh)
+        self.assertIn('release_policy.py" verify-tag', refresh['run'])
+        self.assertIn('--expected-tag-object', refresh['run'])
+        self.assertIn('ci_evidence.py" prepare-image-refresh', refresh['run'])
+        self.assertNotIn('--artifact', refresh['run'])
+        self.assertIn('--run-attempt "${GITHUB_RUN_ATTEMPT}"', refresh['run'])
+
+    def test_status_publisher_uses_attempt_that_prepared_its_bundle(self):
+        publish = self.step('publish-status', 'Publish prepared package status')['run']
+        with tempfile.TemporaryDirectory() as directory:
+            python = Path(directory) / 'python3'
+            python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            python.chmod(0o700)
+            for kind, attempt in [('package', '1'), ('image-refresh', '2')]:
+                with self.subTest(kind=kind):
+                    env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH'],
+                           'STATUS_KIND': kind, 'EVIDENCE_RUN_ATTEMPT': '1', 'GITHUB_RUN_ATTEMPT': '2',
+                           'TAG_OBJECT': 'fixture', 'CICD_DIR': directory, 'RELEASE_TAG': '6.1.2.1',
+                           'EXPECTED_STATUS_STREAM': '6.1.2.1', 'GITHUB_REPOSITORY': 'noironetworks/acc-provision',
+                           'TRAVIS_COMMIT': 'fixture', 'CICD_COMMIT': 'fixture', 'GITHUB_RUN_ID': '7',
+                           'EXPECTED_STATUS_IMAGES': 'fixture'}
+                    result = subprocess.run(['bash', '-c', publish], env=env, text=True, capture_output=True, check=True)
+                    args = result.stdout.splitlines()
+                    self.assertEqual(args[args.index('--expected-run-attempt') + 1], attempt)
 
 if __name__=='__main__':unittest.main()

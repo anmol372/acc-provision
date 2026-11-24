@@ -185,8 +185,9 @@ class CallerContract(unittest.TestCase):
             source = next(step for step in builder['steps'] if step.get('id') == 'source')
             self.assertIn('source_sha=${tagged_commit}', source['run'])
             self.assertEqual(job['env']['TRAVIS_COMMIT'], '${{ needs.build-and-publish.outputs.source-sha }}')
-            self.assertIn('--expected-kind package', run)
-            self.assertIn("outputs.package-index == 'pypi'", job['env']['EXPECTED_STATUS_STREAM'])
+            self.assertIn('--expected-kind "${STATUS_KIND}"', run)
+            self.assertIn('--expected-tag-object "${TAG_OBJECT}"', run)
+            self.assertIn('outputs.status-stream', job['env']['EXPECTED_STATUS_STREAM'])
             self.assertIn("|| ''", job['env']['EXPECTED_STATUS_IMAGES'])
         else:
             self.assertIn('--expected-kind images', run)

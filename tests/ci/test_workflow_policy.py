@@ -149,7 +149,9 @@ class WorkflowPolicy(unittest.TestCase):
             return
         jobs = self.workflow['jobs']
         job = jobs['validate-source' if self.repo == 'opflex' else 'build-and-publish']
-        guards = [s['run'] for s in job['steps'] if 'run' in s and any(marker in s['run'] for marker in ['Trigger tag is the plain', 'tagged_commit=', 'git cat-file -t'])]
+        guards = [s['run'] for s in job['steps'] if 'run' in s and
+                  (s['name'] == 'Derive release identifiers from tag' or
+                   any(marker in s['run'] for marker in ['Trigger tag is the plain', 'tagged_commit=', 'git cat-file -t']))]
         self.assertTrue(guards)
         with tempfile.TemporaryDirectory() as directory:
             fakegit = Path(directory) / 'git'
@@ -169,6 +171,10 @@ esac
             fakegit.chmod(0o755)
             for tag, kind, head, source, expected in [
                 ('6.1.1.8', 'tag', 'a'*40, 'a'*40, True),
+                ('6.1.1.8rc1', 'tag', 'a'*40, 'a'*40, True),
+                ('6.1.1.8.post12', 'tag', 'a'*40, 'a'*40, True),
+                ('6.1.1.8rc01', 'tag', 'a'*40, 'a'*40, False),
+                ('6.1.1.8.post0', 'tag', 'a'*40, 'a'*40, False),
                 ('bad', 'tag', 'a'*40, 'a'*40, False),
                 ('6.1.1.8-opflex-build-base', 'tag', 'a'*40, 'a'*40, False),
                 ('6.1.1.8', 'commit', 'a'*40, 'a'*40, False),
@@ -183,6 +189,40 @@ esac
                        'FIXTURE_TAG_TYPE': kind, 'FIXTURE_HEAD': head, 'FIXTURE_SOURCE': source}
                 result = subprocess.run(['bash', '-c', '\n'.join(guards)], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, expected, f'{tag}/{kind}/{head}/{source}: {result.stdout} {result.stderr}')
+
+    def test_acc_status_runs_only_on_eligible_production_upload_failure(self):
+        status = self.workflow['jobs']['publish-status']
+        condition = ' '.join(status['if'].split())
+        for build, upload, eligible, cancelled, expected in [
+            ('success', 'success', '', False, True),
+            ('success', 'failure', 'true', False, True),
+            ('success', 'failure', '', False, False),
+            ('failure', 'skipped', '', False, False),
+            ('success', 'failure', 'true', True, False),
+        ]:
+            with self.subTest(build=build, upload=upload, eligible=eligible, cancelled=cancelled):
+                context = {'_cancelled': cancelled, 'needs': {
+                    'build-and-publish': {'result': build},
+                    'upload-package': {'result': upload, 'outputs': {'refresh-eligible': eligible}},
+                }}
+                self.assertIs(evaluate(condition, context), expected)
+        upload = self.workflow['jobs']['upload-package']
+        step = next(step for step in upload['steps'] if step.get('id') == 'production-upload')
+        self.assertNotIn('continue-on-error', step)
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / 'python3'
+            script.write_text('#!/bin/sh\nexit "$FIXTURE_UPLOAD_RESULT"\n')
+            script.chmod(0o700)
+            output = Path(directory) / 'outputs'
+            for rc in (0, 1, 3):
+                with self.subTest(rc=rc):
+                    output.write_text('')
+                    env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH'],
+                           'FIXTURE_UPLOAD_RESULT': str(rc), 'GITHUB_OUTPUT': str(output),
+                           'CICD_DIR': directory, 'PACKAGE_ARTIFACT': 'fixture.tar.gz'}
+                    result = subprocess.run(['bash', '-c', step['run']], env=env, capture_output=True)
+                    self.assertEqual(result.returncode, rc)
+                    self.assertEqual(output.read_text(), 'refresh-eligible=true\n' if rc == 3 else '')
 
 if __name__ == '__main__':
     unittest.main()

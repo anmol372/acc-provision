@@ -1,0 +1,460 @@
+name: ACC release rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [publish-package, refresh-image-status]
+        required: true
+      source_ref:
+        description: Reviewed branch or full ACC commit SHA
+        type: string
+        required: true
+      test_version:
+        description: Four-part test release shared with the image builds
+        type: string
+        required: true
+      stream:
+        type: choice
+        options: [z, rc, release]
+        required: true
+      rc_number:
+        description: RC number for the rc stream
+        type: string
+      post_number:
+        description: Optional post number for stable package-only updates
+        type: string
+      cicd_ref:
+        description: Reviewed CICD branch or SHA, or use the approved SHA
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acc-test-${{ inputs.test_version }}
+  queue: max
+
+env:
+  CI_REHEARSAL: '1'
+  CI_ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
+  UPSTREAM_ID: a378a7d
+  TWINE_VERSION: '7.0.0'
+  IMAGES: aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex
+
+jobs:
+  resolve:
+    name: Resolve approved rehearsal inputs
+    if: github.repository == 'anmol372/acc-provision' && github.ref == 'refs/heads/anmrasto/gha-rehearsal-20261119'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment: gha-rehearsal
+    outputs:
+      source-sha: ${{ steps.inputs.outputs.source_sha }}
+      cicd-sha: ${{ steps.inputs.outputs.cicd_sha }}
+      cli-sha: ${{ steps.inputs.outputs.cli_sha }}
+      package-version: ${{ steps.inputs.outputs.package_version }}
+      status-stream: ${{ steps.inputs.outputs.status_stream }}
+    steps:
+      - name: Check out the reviewed workflow
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve reviewed commits and release inputs
+        id: inputs
+        shell: bash
+        env:
+          APPROVED_CICD_SHA: ${{ vars.REHEARSAL_CICD_SHA }}
+          APPROVED_ACC_SHA: ${{ vars.REHEARSAL_SOURCE_SHA }}
+          APPROVED_CLI_SHA: ${{ vars.REHEARSAL_CLI_SHA }}
+          REQUESTED_CICD_REF: ${{ inputs.cicd_ref }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE: ${{ inputs.test_version }}
+          STREAM: ${{ inputs.stream }}
+          RC_NUMBER: ${{ inputs.rc_number }}
+          POST_NUMBER: ${{ inputs.post_number }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -Eeuo pipefail
+          CICD_DIR="$RUNNER_TEMP/cicd"
+          [[ "$APPROVED_CICD_SHA" =~ ^[a-f0-9]{40}$ && "$APPROVED_ACC_SHA" =~ ^[a-f0-9]{40}$ ]] || {
+            echo "::error::Reviewed CICD and ACC source SHAs are required"; exit 1;
+          }
+          helper_ref="${REQUESTED_CICD_REF:-$APPROVED_CICD_SHA}"
+          if [[ ! "$helper_ref" =~ ^[a-f0-9]{40}$ ]]; then
+            [[ "$helper_ref" != refs/* ]] || {
+              echo "::error::CICD ref must be a branch name or a full commit SHA"; exit 1;
+            }
+            git check-ref-format "refs/heads/$helper_ref"
+            helper_ref="refs/heads/$helper_ref"
+          fi
+          git init --quiet "$CICD_DIR"
+          git -C "$CICD_DIR" fetch --quiet --no-tags --depth=1 https://github.com/noironetworks/cicd.git "$helper_ref"
+          [[ "$(git -C "$CICD_DIR" rev-parse 'FETCH_HEAD^{commit}')" == "$APPROVED_CICD_SHA" ]] || {
+            echo "::error::Requested CICD ref did not resolve to the reviewed commit"; exit 1;
+          }
+          git -C "$CICD_DIR" checkout --quiet --detach "$APPROVED_CICD_SHA"
+          output="$(mktemp)"
+          python3 "$CICD_DIR/travis/rehearsal_inputs.py" \
+            --source-directory "$GITHUB_WORKSPACE" --source-ref="$SOURCE_REF" --test-version="$RELEASE" \
+            --stream="$STREAM" --rc-number="$RC_NUMBER" --operation="$OPERATION" --github-output "$output"
+          acc_sha="$(sed -n 's/^source_sha=//p' "$output")"
+          [[ "$acc_sha" == "$APPROVED_ACC_SHA" ]] || {
+            echo "::error::Requested ACC source did not resolve to the reviewed commit"; exit 1;
+          }
+
+          stream_name="$RELEASE"
+          version="$RELEASE"
+          case "$STREAM" in
+            z)
+              [[ "$OPERATION" == publish-package ]] || {
+                echo "::error::The preview stream requires package publication"; exit 1;
+              }
+              version="$RELEASE.dev$GITHUB_RUN_NUMBER"
+              stream_name="$RELEASE.z"
+              ;;
+            rc) version="$RELEASE"rc"$RC_NUMBER"; stream_name="$RELEASE.rc$RC_NUMBER" ;;
+          esac
+          if [[ -n "$POST_NUMBER" ]]; then
+            [[ "$OPERATION" == publish-package && "$STREAM" == release && "$POST_NUMBER" =~ ^[1-9][0-9]*$ ]] || {
+              echo "::error::A positive post number is valid only for release package publication"; exit 1;
+            }
+            version="$RELEASE.post$POST_NUMBER"
+          fi
+          if [[ "$OPERATION" == publish-package ]]; then
+            [[ "$APPROVED_CLI_SHA" =~ ^[a-f0-9]{40}$ ]] || {
+              echo "::error::A reviewed acikubectl source SHA is required"; exit 1;
+            }
+          fi
+          {
+            printf '%s\n' "source_sha=$acc_sha" "cicd_sha=$APPROVED_CICD_SHA" "cli_sha=$APPROVED_CLI_SHA"
+            printf '%s\n' "package_version=$version" "status_stream=$stream_name"
+          } >> "$GITHUB_OUTPUT"
+          printf 'ACC source %s\nCICD helper %s\nTestPyPI package %s\n' \
+            "$acc_sha" "$APPROVED_CICD_SHA" "$version" >> "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: Prepare package without publication credentials
+    needs: resolve
+    if: inputs.operation == 'publish-package'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    outputs:
+      artifact: ${{ format('acc-test-package-{0}-{1}', github.run_id, github.run_attempt) }}
+    env:
+      ACC_SOURCE: ${{ github.workspace }}/acc-source
+      ACI_SOURCE: ${{ github.workspace }}/aci-source
+      CICD_DIR: ${{ github.workspace }}/cicd
+      ACC_SHA: ${{ needs.resolve.outputs.source-sha }}
+      ACI_CLI_SHA: ${{ needs.resolve.outputs.cli-sha }}
+      CICD_COMMIT: ${{ needs.resolve.outputs.cicd-sha }}
+      PACKAGE_VERSION: ${{ needs.resolve.outputs.package-version }}
+      RELEASE_TAG: ${{ inputs.test_version }}
+      STATUS_MODE: ${{ inputs.stream }}
+    steps:
+      - name: Check out the reviewed workflow
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out the selected ACC source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.resolve.outputs.source-sha }}
+          path: acc-source
+          persist-credentials: false
+
+      - name: Check out the selected CLI source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anmol372/aci-containers
+          ref: ${{ needs.resolve.outputs.cli-sha }}
+          path: aci-source
+          persist-credentials: false
+
+      - name: Check out the approved CICD helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: noironetworks/cicd
+          ref: ${{ needs.resolve.outputs.cicd-sha }}
+          path: cicd
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.10'
+          cache: false
+
+      - name: Install package tooling
+        run: python3 -m pip install "twine==$TWINE_VERSION" 'PyYAML==6.0.2'
+
+      - name: Build the requested package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$CI_ARTIFACT_DIR/package"
+          make -C "$ACI_SOURCE" dist-static/acikubectl 2>&1 | tee "$CI_ARTIFACT_DIR/acikubectl-build.log"
+          cp "$ACI_SOURCE/dist-static/acikubectl" "$ACC_SOURCE/provision/bin/acikubectl"
+          stream="$STATUS_MODE"
+          mode=production
+          if [[ "$STATUS_MODE" == z ]]; then mode=preview; fi
+          if [[ "$PACKAGE_VERSION" == *.post* ]]; then stream=post; fi
+          python3 - "$CI_ARTIFACT_DIR/route.json" "$mode" "$stream" "$PACKAGE_VERSION" <<'PY'
+          import json, pathlib, sys
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({
+              "mode": sys.argv[2], "stream": sys.argv[3], "version": sys.argv[4],
+              "index": "testpypi", "rehearsal": True,
+          }) + "\n")
+          PY
+          python3 .github/scripts/prepare-acc-package.py --repo "$ACC_SOURCE" \
+            --route "$CI_ARTIFACT_DIR/route.json" --release-tag "$RELEASE_TAG" --upstream-id "$UPSTREAM_ID" \
+            --artifact-dir "$CI_ARTIFACT_DIR/package" --output "$CI_ARTIFACT_DIR/package-build.json"
+          artifact="$CI_ARTIFACT_DIR/package/acc_provision-$PACKAGE_VERSION.tar.gz"
+          python3 -m twine check "$artifact"
+          python3 "$CICD_DIR/travis/release_policy.py" package-manifest --artifact "$artifact" \
+            --name acc_provision --version "$PACKAGE_VERSION" --index testpypi --source-sha "$ACC_SHA" \
+            --aci-source-sha "$ACI_CLI_SHA" --cicd-commit "$CICD_COMMIT" --output "$CI_ARTIFACT_DIR/package-manifest.json"
+
+      - name: Retain the immutable package for publication
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: acc-test-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ci-artifacts/package/acc_provision-${{ needs.resolve.outputs.package-version }}.tar.gz
+            ci-artifacts/package-manifest.json
+            ci-artifacts/acikubectl-build.log
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish package or refresh image status
+    needs: [resolve, prepare]
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success' &&
+          ((inputs.operation == 'publish-package' && needs.prepare.result == 'success') ||
+           (inputs.operation == 'refresh-image-status' && needs.prepare.result == 'skipped')) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    environment: gha-rehearsal
+    env:
+      CICD_DIR: ${{ github.workspace }}/cicd
+      ACC_SHA: ${{ needs.resolve.outputs.source-sha }}
+      ACI_CLI_SHA: ${{ needs.resolve.outputs.cli-sha }}
+      CICD_COMMIT: ${{ needs.resolve.outputs.cicd-sha }}
+      SELECTED_REF: ${{ inputs.source_ref }}
+      RELEASE_TAG: ${{ inputs.test_version }}
+      STATUS_MODE: ${{ inputs.stream }}
+      RC_NUMBER: ${{ inputs.rc_number }}
+      STATUS_STREAM: ${{ needs.resolve.outputs.status-stream }}
+      PACKAGE_VERSION: ${{ needs.resolve.outputs.package-version }}
+      STATUS_REPOSITORY: https://github.com/noironetworks/test-cicd-status.git
+      STATUS_BRANCH: anmrasto/gha-rehearsal-${{ inputs.test_version }}
+    steps:
+      - name: Recheck current environment approvals
+        shell: bash
+        env:
+          APPROVED_CICD_SHA: ${{ vars.REHEARSAL_CICD_SHA }}
+          APPROVED_ACC_SHA: ${{ vars.REHEARSAL_SOURCE_SHA }}
+          APPROVED_CLI_SHA: ${{ vars.REHEARSAL_CLI_SHA }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$CICD_COMMIT" =~ ^[a-f0-9]{40}$ && "$CICD_COMMIT" == "$APPROVED_CICD_SHA" &&
+             "$ACC_SHA" =~ ^[a-f0-9]{40}$ && "$ACC_SHA" == "$APPROVED_ACC_SHA" ]] || {
+            echo "::error::Source or helper approval changed"; exit 1;
+          }
+          if [[ "$OPERATION" == publish-package ]]; then
+            [[ "$ACI_CLI_SHA" =~ ^[a-f0-9]{40}$ && "$ACI_CLI_SHA" == "$APPROVED_CLI_SHA" ]] || {
+              echo "::error::acikubectl source approval changed"; exit 1;
+            }
+          fi
+          expected_images="$IMAGES"
+          if [[ "$STATUS_MODE" == z ]]; then expected_images=; fi
+          echo "EXPECTED_IMAGES=$expected_images" >> "$GITHUB_ENV"
+
+      - name: Check out only the approved CICD helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: noironetworks/cicd
+          ref: ${{ needs.resolve.outputs.cicd-sha }}
+          path: cicd
+          persist-credentials: false
+
+      - name: Verify checked-out helper and install evidence tooling
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(git -C "$CICD_DIR" rev-parse HEAD)" == "$CICD_COMMIT" ]] || {
+            echo "::error::Checked-out helper differs from approved commit"; exit 1;
+          }
+          python3 -m pip install 'PyYAML==6.0.2'
+
+      - name: Download the exact prepared package
+        if: inputs.operation == 'publish-package'
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: ci-artifacts
+
+      - name: Verify package bytes and provenance before credentials
+        if: inputs.operation == 'publish-package'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          artifact="$CI_ARTIFACT_DIR/package/acc_provision-$PACKAGE_VERSION.tar.gz"
+          manifest="$CI_ARTIFACT_DIR/package-manifest.json"
+          build_log="$CI_ARTIFACT_DIR/acikubectl-build.log"
+          for file in "$artifact" "$manifest" "$build_log"; do
+            [[ -f "$file" && ! -L "$file" ]] || { echo "::error::Prepared package evidence is missing or unsafe"; exit 1; }
+          done
+          python3 - "$CICD_DIR/travis" "$manifest" "$artifact" <<'PYCODE'
+          import json, os, sys
+          from pathlib import Path
+
+          sys.path.insert(0, sys.argv[1])
+          from release_policy import validate_manifest
+
+          manifest = validate_manifest(json.loads(Path(sys.argv[2]).read_text()), sys.argv[3])
+          expected = {
+              "name": "acc-provision",
+              "index": "testpypi",
+              "version": os.environ["PACKAGE_VERSION"],
+              "source_sha": os.environ["ACC_SHA"],
+              "aci_source_sha": os.environ["ACI_CLI_SHA"],
+              "cicd_commit": os.environ["CICD_COMMIT"],
+          }
+          if any(manifest[key] != value for key, value in expected.items()):
+              raise SystemExit("Prepared package does not match approved release inputs")
+          PYCODE
+          echo "PACKAGE_ARTIFACT=$artifact" >> "$GITHUB_ENV"
+          python3 -m pip install "twine==$TWINE_VERSION"
+
+      - name: Prepare status from the selected release
+        id: evidence
+        shell: bash
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_REHEARSAL_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_REHEARSAL_TOKEN }}
+          DOCKER_CONFIG: ${{ runner.temp }}/acc-rehearsal-docker
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$CI_ARTIFACT_DIR"
+          args=(--bundle "$CI_ARTIFACT_DIR/status-bundle" --mode "$STATUS_MODE" --release-tag "$RELEASE_TAG"
+                --upstream-id "$UPSTREAM_ID" --source-ref "$SELECTED_REF" --source-sha "$ACC_SHA"
+                --source-repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID"
+                --run-number "$GITHUB_RUN_NUMBER" --run-attempt "$GITHUB_RUN_ATTEMPT"
+                --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          if [[ "$STATUS_MODE" != z ]]; then
+            install -d -m 700 "$DOCKER_CONFIG"
+            trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+            printf '%s' "${QUAY_TOKEN:?test Quay token required}" | \
+              docker login quay.io --username "${QUAY_USERNAME:?test Quay user required}" --password-stdin
+            unset QUAY_TOKEN QUAY_USERNAME
+            git -c credential.helper= clone --quiet --branch "$STATUS_BRANCH" "$STATUS_REPOSITORY" "$RUNNER_TEMP/acc-test-status"
+            args+=(--status-checkout "$RUNNER_TEMP/acc-test-status")
+          fi
+          if [[ "$STATUS_MODE" == rc ]]; then args+=(--rc-number "$RC_NUMBER"); fi
+          if [[ "$OPERATION" == refresh-image-status ]]; then
+            python3 "$CICD_DIR/travis/ci_evidence.py" prepare-image-refresh "${args[@]}" --expected-images "$IMAGES"
+            echo "STATUS_KIND=image-refresh" >> "$GITHUB_ENV"
+          else
+            python3 "$CICD_DIR/travis/ci_evidence.py" prepare-package "${args[@]}" \
+              --artifact "$PACKAGE_ARTIFACT" --version "$PACKAGE_VERSION" \
+              --registry "https://test.pypi.org/project/acc-provision/$PACKAGE_VERSION/#files" \
+              --build-log "$CI_ARTIFACT_DIR/acikubectl-build.log"
+            echo "STATUS_KIND=package" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload the verified package to TestPyPI
+        id: upload
+        if: inputs.operation == 'publish-package' && steps.evidence.outcome == 'success'
+        shell: bash
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.TEST_PYPI_PASS }}
+        run: |
+          set -Eeuo pipefail
+          if python3 "$CICD_DIR/travis/release_policy.py" upload \
+            --manifest "$CI_ARTIFACT_DIR/package-manifest.json" --artifact "$PACKAGE_ARTIFACT" \
+            --receipt "$CI_ARTIFACT_DIR/upload-receipt.json"; then
+            exit 0
+          else
+            result=$?
+            if [[ "$result" == 3 ]]; then echo 'refresh-eligible=true' >> "$GITHUB_OUTPUT"; fi
+            exit "$result"
+          fi
+
+      - name: Select package status or image refresh
+        id: status-route
+        if: >-
+          ${{ !cancelled() && steps.evidence.outcome == 'success' &&
+              (inputs.operation == 'refresh-image-status' || steps.upload.outcome == 'success' ||
+               (inputs.stream != 'z' && steps.upload.outputs.refresh-eligible == 'true')) }}
+        shell: bash
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_REHEARSAL_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_REHEARSAL_TOKEN }}
+          DOCKER_CONFIG: ${{ runner.temp }}/acc-rehearsal-docker
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          set -Eeuo pipefail
+          echo "EVIDENCE_BUNDLE=$CI_ARTIFACT_DIR/status-bundle" >> "$GITHUB_ENV"
+          [[ "$STATUS_KIND" == package ]] || exit 0
+          checkout="$RUNNER_TEMP/acc-test-status"
+          args=(--status-checkout "$checkout" --mode "$STATUS_MODE" --release-tag "$RELEASE_TAG")
+          if [[ "$STATUS_MODE" == rc ]]; then args+=(--rc-number "$RC_NUMBER"); fi
+          receipt=()
+          if [[ "$UPLOAD_OUTCOME" == success ]]; then receipt+=(--receipt "$CI_ARTIFACT_DIR/upload-receipt.json"); fi
+          python3 "$CICD_DIR/travis/ci_evidence.py" package-status-route "${args[@]}" \
+            --index testpypi --version "$PACKAGE_VERSION" --output "$CI_ARTIFACT_DIR/status-route.json" \
+            ${receipt[@]+"${receipt[@]}"}
+          if [[ "$(jq -er .kind "$CI_ARTIFACT_DIR/status-route.json")" == image-refresh ]]; then
+            install -d -m 700 "$DOCKER_CONFIG"
+            trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+            printf '%s' "${QUAY_TOKEN:?test Quay token required}" | \
+              docker login quay.io --username "${QUAY_USERNAME:?test Quay user required}" --password-stdin
+            unset QUAY_TOKEN QUAY_USERNAME
+            python3 "$CICD_DIR/travis/ci_evidence.py" prepare-image-refresh "${args[@]}" \
+              --bundle "$CI_ARTIFACT_DIR/refresh-bundle" --upstream-id "$UPSTREAM_ID" --expected-images "$IMAGES" \
+              --source-ref "$SELECTED_REF" --source-sha "$ACC_SHA" --source-repository "$GITHUB_REPOSITORY" \
+              --run-id "$GITHUB_RUN_ID" --run-number "$GITHUB_RUN_NUMBER" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+              --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            {
+              echo "STATUS_KIND=image-refresh"
+              echo "EXPECTED_IMAGES=$IMAGES"
+              echo "EVIDENCE_BUNDLE=$CI_ARTIFACT_DIR/refresh-bundle"
+            } >> "$GITHUB_ENV"
+            echo "Package upload $UPLOAD_OUTCOME. Retaining the selected package during image refresh." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish the rehearsal status bundle
+        if: ${{ !cancelled() && steps.status-route.outcome == 'success' }}
+        shell: bash
+        env:
+          TRAVIS_TAGGER: ${{ secrets.TEST_CICD_STATUS_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          args=()
+          if [[ "$STATUS_KIND" == package ]]; then args+=(--receipt "$CI_ARTIFACT_DIR/upload-receipt.json"); fi
+          python3 "$CICD_DIR/travis/ci_evidence.py" publish \
+            --bundle "$EVIDENCE_BUNDLE" --expected-kind "$STATUS_KIND" \
+            --expected-release-tag "$RELEASE_TAG" --expected-stream "$STATUS_STREAM" \
+            --expected-source-repository "$GITHUB_REPOSITORY" --expected-source-sha "$ACC_SHA" \
+            --expected-cicd-sha "$CICD_COMMIT" --expected-images "$EXPECTED_IMAGES" \
+            --expected-run-id "$GITHUB_RUN_ID" --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --repository "$STATUS_REPOSITORY" --branch "$STATUS_BRANCH" ${args[@]+"${args[@]}"}
+
+      - name: Retain test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: acc-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-artifacts/
+          retention-days: 14

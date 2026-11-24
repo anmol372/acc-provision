@@ -7,12 +7,14 @@ on:
       - "**"
     tags:
       - "[0-9]+.[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+.[0-9]+rc[1-9]*"
+      - "[0-9]+.[0-9]+.[0-9]+.[0-9]+.post[1-9]*"
 
 permissions:
   contents: read
 
 env:
-  CICD_COMMIT: 3b1d73b4f0518c7f28ac81d4ebc58869b6c52786
+  CICD_COMMIT: 85588e18814883cba3a4e7b57fe896c08b7d7dff
 
 jobs:
   run-unit-tests:
@@ -82,7 +84,12 @@ jobs:
     outputs:
       package-index: ${{ steps.route.outputs.index }}
       package-version: ${{ steps.route.outputs.version }}
+      release-base: ${{ steps.release.outputs.base }}
+      rc-number: ${{ steps.release.outputs.rc_number }}
+      status-mode: ${{ steps.route.outputs.status_mode }}
+      status-stream: ${{ steps.route.outputs.status_stream }}
       source-sha: ${{ steps.source.outputs.source_sha }}
+      tag-object: ${{ steps.source.outputs.tag_object }}
       package-artifact: ${{ format('acc-provision-prepared-{0}-{1}', github.run_id, github.run_attempt) }}
       evidence-run-attempt: ${{ github.run_attempt }}
     if: github.event_name == 'push' && github.event.deleted == false && github.repository == 'noironetworks/acc-provision' && startsWith(github.ref, 'refs/tags/')
@@ -114,24 +121,31 @@ jobs:
           persist-credentials: false
 
       - name: Derive release identifiers from tag
+        id: release
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          # Trigger tag is the plain release tag (e.g. 6.1.2.1); UPSTREAM_ID comes from the repo variable.
           tag="${GITHUB_REF_NAME}"
-          [[ "${tag}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "::error::Trigger tag ${tag} is not a release tag of form N.N.N.N (e.g. 6.1.2.1)"
+          [[ "${tag}" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(rc([1-9][0-9]*)|\.post[1-9][0-9]*)?$ ]] || {
+            echo "::error::Release tag must be R, RrcN or R.postN with positive canonical N"
             exit 1
           }
-          [[ -n "${UPSTREAM_ID}" ]] || {
-            echo "::error::UPSTREAM_ID is empty; set the UPSTREAM_ID Actions variable on this repository (e.g. 81c2369)"
+          base="${BASH_REMATCH[1]}"
+          rc_number="${BASH_REMATCH[3]:-}"
+          [[ "${UPSTREAM_ID}" =~ ^[0-9a-f]+$ ]] || {
+            echo "::error::UPSTREAM_ID must be a hexadecimal repository variable"
             exit 1
           }
           {
-            echo "RELEASE_TAG=${tag}"
+            echo "RELEASE_TAG=${base}"
             echo "SAFE_TAG=${tag}"
+            echo "RC_NUMBER=${rc_number}"
           } >> "${GITHUB_ENV}"
+          {
+            echo "base=${base}"
+            echo "rc_number=${rc_number}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Validate safe tag source
         id: source
@@ -160,8 +174,12 @@ jobs:
             exit 1
           }
 
+          tag_object="$(git rev-parse "refs/tags/${SAFE_TAG}")"
           echo "TRAVIS_COMMIT=${tagged_commit}" >> "${GITHUB_ENV}"
-          echo "source_sha=${tagged_commit}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "source_sha=${tagged_commit}"
+            echo "tag_object=${tag_object}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -217,9 +235,23 @@ jobs:
             --build-number "${GITHUB_RUN_NUMBER}" --output "${CI_ARTIFACT_DIR}/route.json"
           index="$(jq -r .index "${CI_ARTIFACT_DIR}/route.json")"
           version="$(jq -r .version "${CI_ARTIFACT_DIR}/route.json")"
-          echo "index=${index}" >> "${GITHUB_OUTPUT}"
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "PYPI_TARGET=${index}" >> "${GITHUB_ENV}"
+          status_mode="$(jq -er .stream "${CI_ARTIFACT_DIR}/route.json")"
+          case "${index}:${status_mode}" in
+            testpypi:z) status_stream="${RELEASE_TAG}.z" ;;
+            pypi:rc) status_stream="${RELEASE_TAG}.rc${RC_NUMBER}" ;;
+            pypi:release) status_stream="${RELEASE_TAG}" ;;
+            *) echo "::error::Unexpected index for the selected ACC release stream"; exit 1 ;;
+          esac
+          {
+            echo "index=${index}"
+            echo "version=${version}"
+            echo "status_mode=${status_mode}"
+            echo "status_stream=${status_stream}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "PYPI_TARGET=${index}"
+            echo "STATUS_MODE=${status_mode}"
+          } >> "${GITHUB_ENV}"
           if [[ "${index}" == pypi ]]; then
             [[ -f ci/release-inputs.json && -f "${PUBLICKEYFILE}" ]] || {
               echo "::error::Production requires the reviewed input lock and authorized public key"; exit 1;
@@ -234,7 +266,7 @@ jobs:
           mkdir -p "${CI_ARTIFACT_DIR}"
           python -m pip install ./provision
           if [[ "${PYPI_TARGET}" == pypi ]]; then
-            locked_aci="$(jq -er '.sources["noironetworks/aci-containers"]' ci/release-inputs.json)"
+            locked_aci="$(jq -er 'if has("cli_source_sha") then .cli_source_sha else .sources["noironetworks/aci-containers"] end' ci/release-inputs.json)"
             [[ "${locked_aci}" =~ ^[0-9a-f]{40}$ ]] || {
               echo "::error::Production requires a full locked ACI source SHA"; exit 1;
             }
@@ -269,13 +301,13 @@ jobs:
           pathlib.Path(path).write_text(json.dumps({'schema_version': 1, 'repository': 'noironetworks/aci-containers',
               'source_sha': sha, 'selection': selection, 'trigger_tag': trigger}, indent=2) + '\n')
           PYCODE
-          pushd "${aci_dir}"
-          "${CICD_DIR}/travis/show-git-repo-status.sh"
-          make -C . dist-static/acikubectl
-          popd
+          (
+            cd "${aci_dir}"
+            "${CICD_DIR}/travis/show-git-repo-status.sh"
+            make -C . dist-static/acikubectl
+          ) 2>&1 | tee "${CI_ARTIFACT_DIR}/build-acc-provision.log"
 
           cp "${aci_dir}/dist-static/acikubectl" provision/bin/acikubectl
-          "${CICD_DIR}/travis/build-acc-provision.sh" | tee "${CI_ARTIFACT_DIR}/build-acc-provision.log"
 
       - name: Prepare package bytes and manifest without publication credentials
         id: package
@@ -320,13 +352,14 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          mode=z
           args=()
-          if [[ "${PYPI_TARGET}" == pypi ]]; then
-            mode=release
+          if [[ "${STATUS_MODE}" != z ]]; then
             git -c credential.helper= clone --quiet --branch main \
               https://github.com/noironetworks/cicd-status.git "${RUNNER_TEMP}/status-inputs"
             args+=(--status-checkout "${RUNNER_TEMP}/status-inputs")
+          fi
+          if [[ "${STATUS_MODE}" == rc ]]; then
+            args+=(--rc-number "${RC_NUMBER}")
           fi
           registry="https://test.pypi.org/project/acc-provision/${PACKAGE_VERSION}/#files"
           if [[ "${PYPI_TARGET}" == pypi ]]; then
@@ -334,13 +367,13 @@ jobs:
           fi
           python3 "${CICD_DIR}/travis/ci_evidence.py" prepare-package \
             --artifact "${PACKAGE_ARTIFACT}" --bundle "${CI_ARTIFACT_DIR}/status-bundle" \
-            --mode "${mode}" --version "${PACKAGE_VERSION}" --registry "${registry}" \
+            --mode "${STATUS_MODE}" --version "${PACKAGE_VERSION}" --registry "${registry}" \
             --build-log "${CI_ARTIFACT_DIR}/build-acc-provision.log" \
             --release-tag "${RELEASE_TAG}" --source-repository "${GITHUB_REPOSITORY}" \
             --source-sha "${TRAVIS_COMMIT}" --run-id "${GITHUB_RUN_ID}" \
             --run-number "${GITHUB_RUN_NUMBER}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
             --run-url "${TRAVIS_JOB_WEB_URL}" --trigger-tag "${GITHUB_REF_NAME}" \
-            --upstream-id "${UPSTREAM_ID}" "${args[@]}"
+            --upstream-id "${UPSTREAM_ID}" ${args[@]+"${args[@]}"}
 
       - name: Upload workflow artifacts
         if: always()
@@ -355,6 +388,8 @@ jobs:
     name: Upload prepared ACC package
     outputs:
       receipt-artifact: ${{ format('acc-provision-upload-{0}-{1}', github.run_id, github.run_attempt) }}
+      receipt-id: ${{ steps.receipt.outputs.artifact-id }}
+      refresh-eligible: ${{ steps.production-upload.outputs.refresh-eligible }}
     needs: build-and-publish
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -398,7 +433,7 @@ jobs:
           import json, os, pathlib, re
           manifest = json.loads(pathlib.Path('ci-artifacts/package-manifest.json').read_text())
           filename = manifest['filename']
-          if not re.fullmatch(r'acc_provision-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?\.tar\.gz', filename):
+          if not re.fullmatch(r'acc_provision-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+|rc[1-9][0-9]*|\.post[1-9][0-9]*)?\.tar\.gz', filename):
               raise SystemExit('Invalid retained package filename')
           artifact = pathlib.Path('ci-artifacts/package') / filename
           if artifact.is_symlink() or not artifact.is_file():
@@ -411,6 +446,7 @@ jobs:
         shell: bash
         run: docker buildx version
       - name: Upload prepared preview package
+        id: preview-upload
         if: needs.build-and-publish.outputs.package-index == 'testpypi'
         shell: bash
         env:
@@ -422,6 +458,7 @@ jobs:
             --manifest ci-artifacts/package-manifest.json --artifact "${PACKAGE_ARTIFACT}" \
             --receipt ci-artifacts/upload-receipt.json
       - name: Upload authorized production package
+        id: production-upload
         if: needs.build-and-publish.outputs.package-index == 'pypi'
         shell: bash
         env:
@@ -434,9 +471,16 @@ jobs:
             --manifest ci-artifacts/package-manifest.json --artifact "${PACKAGE_ARTIFACT}" \
             --receipt ci-artifacts/upload-receipt.json \
             --authorization ci-artifacts/authorization.json --repo . \
-            --policy "${CICD_DIR}/travis/release-policy.json"
+            --policy "${CICD_DIR}/travis/release-policy.json" || {
+              result=$?
+              if [[ "$result" == 3 ]]; then
+                echo "refresh-eligible=true" >> "$GITHUB_OUTPUT"
+              fi
+              exit "$result"
+            }
       - name: Upload publication receipt
-        if: always()
+        id: receipt
+        if: ${{ !cancelled() && (steps.preview-upload.outcome == 'success' || steps.production-upload.outcome == 'success') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: acc-provision-upload-${{ github.run_id }}-${{ github.run_attempt }}
@@ -449,20 +493,31 @@ jobs:
     needs:
       - build-and-publish
       - upload-package
+    if: >-
+      ${{ !cancelled() && needs.build-and-publish.result == 'success' &&
+          (needs.upload-package.result == 'success' ||
+           (needs.upload-package.result == 'failure' &&
+            needs.upload-package.outputs.refresh-eligible == 'true')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    concurrency:
+      group: acc-provision-status-${{ needs.build-and-publish.outputs.release-base }}
+      cancel-in-progress: false
     env:
       TRAVIS_COMMIT: ${{ needs.build-and-publish.outputs.source-sha }}
+      TAG_OBJECT: ${{ needs.build-and-publish.outputs.tag-object }}
+      RELEASE_TAG: ${{ needs.build-and-publish.outputs.release-base }}
+      RC_NUMBER: ${{ needs.build-and-publish.outputs.rc-number }}
+      STATUS_MODE: ${{ needs.build-and-publish.outputs.status-mode }}
+      PACKAGE_INDEX: ${{ needs.build-and-publish.outputs.package-index }}
+      PACKAGE_VERSION: ${{ needs.build-and-publish.outputs.package-version }}
+      UPSTREAM_ID: ${{ vars.UPSTREAM_ID }}
       EVIDENCE_RUN_ATTEMPT: ${{ needs.build-and-publish.outputs.evidence-run-attempt }}
-      EXPECTED_STATUS_STREAM: ${{ needs.build-and-publish.outputs.package-index == 'pypi' && github.ref_name || format('{0}.z', github.ref_name) }}
-      EXPECTED_STATUS_IMAGES: ${{ needs.build-and-publish.outputs.package-index == 'pypi' && 'aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex' || '' }}
+      EXPECTED_STATUS_STREAM: ${{ needs.build-and-publish.outputs.status-stream }}
+      EXPECTED_STATUS_IMAGES: ${{ needs.build-and-publish.outputs.status-mode != 'z' && 'aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex' || '' }}
     steps:
-      - name: Download prepared status bundle
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
-        with:
-          name: ${{ needs.build-and-publish.outputs.package-artifact }}
-          path: ci-artifacts
       - name: Download verified upload receipt
+        if: needs.upload-package.outputs.receipt-id != ''
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: ${{ needs.upload-package.outputs.receipt-artifact }}
@@ -484,16 +539,101 @@ jobs:
             echo "::error::CICD checkout does not match reviewed pin"; exit 1;
           }
           echo "CICD_DIR=${cicd_dir}" >> "${GITHUB_ENV}"
+      - name: Select package status or independent image refresh
+        id: status-route
+        shell: bash
+        env:
+          UPLOAD_RESULT: ${{ needs.upload-package.result }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p ci-artifacts
+          receipt=ci-artifacts/receipt/upload-receipt.json
+          if [[ "${UPLOAD_RESULT}" == success && ! -f "${receipt}" ]]; then
+            echo "::error::Successful upload must provide its verified receipt"
+            exit 1
+          fi
+          kind=package
+          if [[ "${STATUS_MODE}" != z ]]; then
+            checkout="${RUNNER_TEMP}/status-inputs"
+            git -c credential.helper= clone --quiet --branch main \
+              https://github.com/noironetworks/cicd-status.git "${checkout}"
+            args=()
+            if [[ "${STATUS_MODE}" == rc ]]; then
+              args+=(--rc-number "${RC_NUMBER}")
+            fi
+            if [[ -f "${receipt}" ]]; then
+              args+=(--receipt "${receipt}")
+            fi
+            python3 "${CICD_DIR}/travis/ci_evidence.py" package-status-route \
+              --status-checkout "${checkout}" --release-tag "${RELEASE_TAG}" \
+              --mode "${STATUS_MODE}" --index "${PACKAGE_INDEX}" --version "${PACKAGE_VERSION}" \
+              --output ci-artifacts/status-route.json ${args[@]+"${args[@]}"}
+            kind="$(jq -er .kind ci-artifacts/status-route.json)"
+          fi
+          [[ "${kind}" == package || "${kind}" == image-refresh ]]
+          echo "kind=${kind}" >> "${GITHUB_OUTPUT}"
+          echo "STATUS_KIND=${kind}" >> "${GITHUB_ENV}"
+      - name: Download prepared status bundle
+        if: steps.status-route.outputs.kind == 'package'
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ needs.build-and-publish.outputs.package-artifact }}
+          path: ci-artifacts
+      - name: Check out captured source for image refresh authorization
+        if: steps.status-route.outputs.kind == 'image-refresh'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.build-and-publish.outputs.source-sha }}
+          path: release-source
+          persist-credentials: false
+      - name: Verify tag and prepare image-only status without publication credentials
+        if: steps.status-route.outputs.kind == 'image-refresh'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          tag="${GITHUB_REF_NAME}"
+          git -C release-source fetch --force --no-tags origin "+refs/tags/${tag}:refs/tags/${tag}"
+          python3 "${CICD_DIR}/travis/release_policy.py" verify-tag \
+            --repo release-source --tag "${tag}" --policy "${CICD_DIR}/travis/release-policy.json" \
+            --public-key release-source/ci/release-signing-key.asc \
+            --expected-source-sha "${TRAVIS_COMMIT}" --expected-tag-object "${TAG_OBJECT}" \
+            --output ci-artifacts/refresh-tag.json
+          args=()
+          if [[ "${STATUS_MODE}" == rc ]]; then
+            args+=(--rc-number "${RC_NUMBER}")
+          fi
+          python3 "${CICD_DIR}/travis/ci_evidence.py" prepare-image-refresh \
+            --bundle ci-artifacts/image-refresh --mode "${STATUS_MODE}" \
+            --status-checkout "${RUNNER_TEMP}/status-inputs" --release-tag "${RELEASE_TAG}" \
+            --source-repository "${GITHUB_REPOSITORY}" --source-sha "${TRAVIS_COMMIT}" \
+            --run-id "${GITHUB_RUN_ID}" --run-number "${GITHUB_RUN_NUMBER}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --trigger-tag "${tag}" --tag-object "${TAG_OBJECT}" --upstream-id "${UPSTREAM_ID}" \
+            --expected-images "${EXPECTED_STATUS_IMAGES}" ${args[@]+"${args[@]}"}
+      - name: Retain image refresh evidence
+        if: steps.status-route.outputs.kind == 'image-refresh'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: acc-provision-image-refresh-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-artifacts/image-refresh/
+          if-no-files-found: error
+          retention-days: 14
       - name: Publish prepared package status
         shell: bash
         env:
           TRAVIS_TAGGER: ${{ secrets.GITHUBACTIONS_TAGGER }}
         run: |
           set -Eeuo pipefail
+          case "${STATUS_KIND}" in
+            package) args=(--bundle ci-artifacts/status-bundle --receipt ci-artifacts/receipt/upload-receipt.json) ;;
+            image-refresh)
+              args=(--bundle ci-artifacts/image-refresh --expected-tag-object "${TAG_OBJECT}")
+              EVIDENCE_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT}"
+              ;;
+            *) echo "::error::Unknown ACC status route"; exit 1 ;;
+          esac
           python3 "${CICD_DIR}/travis/ci_evidence.py" publish \
-            --bundle ci-artifacts/status-bundle \
-            --receipt ci-artifacts/receipt/upload-receipt.json \
-            --expected-release-tag "${GITHUB_REF_NAME}" --expected-kind package \
+            "${args[@]}" --expected-release-tag "${RELEASE_TAG}" --expected-kind "${STATUS_KIND}" \
             --expected-stream "${EXPECTED_STATUS_STREAM}" \
             --expected-source-repository "${GITHUB_REPOSITORY}" --expected-source-sha "${TRAVIS_COMMIT}" \
             --expected-cicd-sha "${CICD_COMMIT}" --expected-run-id "${GITHUB_RUN_ID}" \

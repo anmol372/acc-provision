@@ -28,7 +28,12 @@ class AccBinarySource(unittest.TestCase):
             'GITHUB_ENV':str(self.dir/'github-env'),'FIXTURE_DIR':str(self.dir),'FIXTURE_PREVIEW_DIR':str(self.preview),'FIXTURE_EXPECTED_SHA':LOCKED}
         self.lock(LOCKED)
         self.executable('python', "import sys\nif sys.argv[1:3] != ['-m','pip']: raise SystemExit(90)\n")
-        self.executable('jq', "import json,sys\nif sys.argv[-2] != '.sources[\"noironetworks/aci-containers\"]': raise SystemExit(90)\nprint(json.load(open(sys.argv[-1]))['sources']['noironetworks/aci-containers'])\n")
+        self.executable('jq', """import json,sys
+if sys.argv[-2] != 'if has("cli_source_sha") then .cli_source_sha else .sources["noironetworks/aci-containers"] end':
+    raise SystemExit(90)
+lock = json.load(open(sys.argv[-1]))
+print(lock['cli_source_sha'] if 'cli_source_sha' in lock else lock['sources']['noironetworks/aci-containers'])
+""")
         self.executable('git', '''import json,os,pathlib,sys
 root=pathlib.Path(os.environ['FIXTURE_DIR']);args=sys.argv[1:]
 with (root/'git-calls.jsonl').open('a') as stream: stream.write(json.dumps(args)+'\\n')
@@ -96,6 +101,17 @@ pathlib.Path('dist-static').mkdir(exist_ok=True);pathlib.Path('dist-static/aciku
         self.execute(success=False)
         self.assertFalse((self.dir/'make-called').exists())
         self.assertFalse((self.artifacts/'acikubectl-source.json').exists())
+
+    def test_independent_cli_source_preserves_image_producer_source(self):
+        lock_path = self.repo / 'ci/release-inputs.json'
+        lock = json.loads(lock_path.read_text())
+        lock['cli_source_sha'] = MOVED
+        lock_path.write_text(json.dumps(lock))
+        self.env['FIXTURE_EXPECTED_SHA'] = MOVED
+        self.execute()
+        fetches = [call for call in self.calls() if 'fetch' in call]
+        self.assertEqual([call[-1] for call in fetches], [MOVED])
+        self.assertEqual(json.loads(lock_path.read_text())['sources']['noironetworks/aci-containers'], LOCKED)
 
     def test_non_sha_lock_or_unknown_target_fails_before_git_or_Go(self):
         self.lock('master')
