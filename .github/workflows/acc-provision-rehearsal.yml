@@ -93,7 +93,7 @@ jobs:
             helper_ref="refs/heads/$helper_ref"
           fi
           git init --quiet "$CICD_DIR"
-          git -C "$CICD_DIR" fetch --quiet --no-tags --depth=1 https://github.com/noironetworks/cicd.git "$helper_ref"
+          git -C "$CICD_DIR" fetch --quiet --no-tags --depth=1 https://github.com/anmol372/cicd.git "$helper_ref"
           [[ "$(git -C "$CICD_DIR" rev-parse 'FETCH_HEAD^{commit}')" == "$APPROVED_CICD_SHA" ]] || {
             echo "::error::Requested CICD ref did not resolve to the reviewed commit"; exit 1;
           }
@@ -180,7 +180,7 @@ jobs:
       - name: Check out the approved CICD helper
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: noironetworks/cicd
+          repository: anmol372/cicd
           ref: ${{ needs.resolve.outputs.cicd-sha }}
           path: cicd
           persist-credentials: false
@@ -281,7 +281,7 @@ jobs:
       - name: Check out only the approved CICD helper
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: noironetworks/cicd
+          repository: anmol372/cicd
           ref: ${{ needs.resolve.outputs.cicd-sha }}
           path: cicd
           persist-credentials: false

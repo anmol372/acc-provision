@@ -35,7 +35,7 @@ class RehearsalPackaging(unittest.TestCase):
         self.assertNotIn("setup.py", str(publish))
         self.assertNotIn("make -C", str(publish))
         checkouts = [step["with"] for step in publish["steps"] if step.get("uses", "").startswith("actions/checkout@")]
-        self.assertEqual([checkout["repository"] for checkout in checkouts], ["noironetworks/cicd"])
+        self.assertEqual([checkout["repository"] for checkout in checkouts], ["anmol372/cicd"])
         download = next(step for step in publish["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["if"], "inputs.operation == 'publish-package'")
         self.assertEqual(download["with"]["name"], "${{ needs.prepare.outputs.artifact }}")
