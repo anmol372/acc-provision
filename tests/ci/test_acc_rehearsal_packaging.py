@@ -39,15 +39,18 @@ class RehearsalPackaging(unittest.TestCase):
         download = next(step for step in publish["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["if"], "inputs.operation == 'publish-package'")
         self.assertEqual(download["with"]["name"], "${{ needs.prepare.outputs.artifact }}")
-        for operation, result, expected in [
-            ("publish-package", "success", True),
-            ("publish-package", "failure", False),
-            ("refresh-image-status", "skipped", True),
-            ("refresh-image-status", "failure", False),
+        for operation, result, publish_enabled, expected in [
+            ("publish-package", "success", "true", True),
+            ("publish-package", "success", "", False),
+            ("publish-package", "failure", "true", False),
+            ("refresh-image-status", "skipped", "true", True),
+            ("refresh-image-status", "skipped", "false", False),
+            ("refresh-image-status", "failure", "true", False),
         ]:
-            with self.subTest(operation=operation, result=result):
+            with self.subTest(operation=operation, result=result, publish_enabled=publish_enabled):
                 context = {"inputs": {"operation": operation},
-                           "needs": {"resolve": {"result": "success"}, "prepare": {"result": result}}}
+                           "needs": {"resolve": {"result": "success", "outputs": {"publish-enabled": publish_enabled}},
+                                     "prepare": {"result": result}}}
                 self.assertEqual(evaluate(" ".join(publish["if"].split()), context), expected)
 
     def test_only_package_index_failure_enables_upload_continuation(self):

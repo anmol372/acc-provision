@@ -56,6 +56,7 @@ jobs:
       cli-sha: ${{ steps.inputs.outputs.cli_sha }}
       package-version: ${{ steps.inputs.outputs.package_version }}
       status-stream: ${{ steps.inputs.outputs.status_stream }}
+      publish-enabled: ${{ steps.inputs.outputs.publish_enabled }}
     steps:
       - name: Check out the reviewed workflow
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -71,6 +72,7 @@ jobs:
           APPROVED_CICD_SHA: ${{ vars.REHEARSAL_CICD_SHA }}
           APPROVED_ACC_SHA: ${{ vars.REHEARSAL_SOURCE_SHA }}
           APPROVED_CLI_SHA: ${{ vars.REHEARSAL_CLI_SHA }}
+          ENABLE_PUBLISH: ${{ vars.REHEARSAL_ENABLE_PUBLISH }}
           REQUESTED_CICD_REF: ${{ inputs.cicd_ref }}
           SOURCE_REF: ${{ inputs.source_ref }}
           RELEASE: ${{ inputs.test_version }}
@@ -80,6 +82,9 @@ jobs:
           OPERATION: ${{ inputs.operation }}
         run: |
           set -Eeuo pipefail
+          if [[ "$OPERATION" == refresh-image-status && "$ENABLE_PUBLISH" != true ]]; then
+            echo "::error::Refreshing rehearsal image status requires REHEARSAL_ENABLE_PUBLISH=true"; exit 1;
+          fi
           CICD_DIR="$RUNNER_TEMP/cicd"
           [[ "$APPROVED_CICD_SHA" =~ ^[a-f0-9]{40}$ && "$APPROVED_ACC_SHA" =~ ^[a-f0-9]{40}$ ]] || {
             echo "::error::Reviewed CICD and ACC source SHAs are required"; exit 1;
@@ -133,9 +138,13 @@ jobs:
           {
             printf '%s\n' "source_sha=$acc_sha" "cicd_sha=$APPROVED_CICD_SHA" "cli_sha=$APPROVED_CLI_SHA"
             printf '%s\n' "package_version=$version" "status_stream=$stream_name"
+            if [[ "$ENABLE_PUBLISH" == true ]]; then printf 'publish_enabled=true\n'; fi
           } >> "$GITHUB_OUTPUT"
           printf 'ACC source %s\nCICD helper %s\nTestPyPI package %s\n' \
             "$acc_sha" "$APPROVED_CICD_SHA" "$version" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$ENABLE_PUBLISH" != true ]]; then
+            printf 'Prepare and retain package only. Rehearsal publication is disabled.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   prepare:
     name: Prepare package without publication credentials
@@ -236,7 +245,7 @@ jobs:
     name: Publish package or refresh image status
     needs: [resolve, prepare]
     if: >-
-      ${{ !cancelled() && needs.resolve.result == 'success' &&
+      ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish-enabled == 'true' &&
           ((inputs.operation == 'publish-package' && needs.prepare.result == 'success') ||
            (inputs.operation == 'refresh-image-status' && needs.prepare.result == 'skipped')) }}
     runs-on: ubuntu-22.04
@@ -262,9 +271,11 @@ jobs:
           APPROVED_CICD_SHA: ${{ vars.REHEARSAL_CICD_SHA }}
           APPROVED_ACC_SHA: ${{ vars.REHEARSAL_SOURCE_SHA }}
           APPROVED_CLI_SHA: ${{ vars.REHEARSAL_CLI_SHA }}
+          ENABLE_PUBLISH: ${{ vars.REHEARSAL_ENABLE_PUBLISH }}
           OPERATION: ${{ inputs.operation }}
         run: |
           set -Eeuo pipefail
+          [[ "$ENABLE_PUBLISH" == true ]] || { echo "::error::Rehearsal publication is disabled"; exit 1; }
           [[ "$CICD_COMMIT" =~ ^[a-f0-9]{40}$ && "$CICD_COMMIT" == "$APPROVED_CICD_SHA" &&
              "$ACC_SHA" =~ ^[a-f0-9]{40}$ && "$ACC_SHA" == "$APPROVED_ACC_SHA" ]] || {
             echo "::error::Source or helper approval changed"; exit 1;
