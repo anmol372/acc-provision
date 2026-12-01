@@ -39,7 +39,7 @@ concurrency:
 env:
   CI_REHEARSAL: '1'
   CI_ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
-  UPSTREAM_ID: a378a7d
+  UPSTREAM_ID: "81c2369"
   TWINE_VERSION: '7.0.0'
   IMAGES: aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex
 
