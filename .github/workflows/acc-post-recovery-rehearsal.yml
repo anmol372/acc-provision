@@ -12,14 +12,15 @@ concurrency:
 
 env:
   RELEASE_TAG: '0.0.20261201.2'
-  PACKAGE_VERSION: '0.0.20261201.2.post1'
+  PACKAGE_VERSION: '0.0.20261201.2.post2'
   UPSTREAM_ID: '81c2369'
   ACC_REHEARSAL_SOURCE: 072a20713a4fa46e5fd3ea9707488f0273ac3c32
   CLI_REHEARSAL_SOURCE: fa68cae8c23f78dfde80f684dd191e586f538d79
-  CICD_COMMIT: 6d9f6b98c1dcc0d9fdfbbf6922ed2e72bc22abed
+  CICD_COMMIT: 9d6fe70ce83e34cd9bdcf7520fa20931d8519f9a
   STATUS_REPOSITORY: https://github.com/noironetworks/test-cicd-status.git
-  STATUS_BRANCH: anmrasto/gha-rehearsal-0.0.20261201.2-post1-recovery
-  STATUS_SEED: effcc512c8d9d4662daeafc1eeddf41dd3e99760
+  STATUS_BRANCH: anmrasto/gha-rehearsal-0.0.20261201.2-post2-recovery
+  STATUS_SEED: a37ea80d245abc693268b64ee1c85e7069cf2483
+  STATUS_REFRESH: 008cad981d31889b0a6f6e86ba1c1d62c648f514
   EXPECTED_IMAGES: aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex
   CI_ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
 
@@ -147,7 +148,11 @@ jobs:
           [[ "$GITHUB_RUN_ATTEMPT" == 1 || "$GITHUB_RUN_ATTEMPT" == 2 ]]
           checkout="$RUNNER_TEMP/post-test-status"
           git -c credential.helper= clone --quiet --depth=1 --single-branch --branch "$STATUS_BRANCH" "$STATUS_REPOSITORY" "$checkout"
-          [[ "$(git -C "$checkout" rev-parse HEAD)" == "$STATUS_SEED" ]]
+          expected_head="$STATUS_SEED"
+          if [[ "$GITHUB_RUN_ATTEMPT" == 2 ]]; then
+            expected_head="$STATUS_REFRESH"
+          fi
+          [[ "$(git -C "$checkout" rev-parse HEAD)" == "$expected_head" ]]
           printf 'STATUS_CHECKOUT=%s\n' "$checkout" >> "$GITHUB_ENV"
 
       - name: Check out the exact CICD candidate
