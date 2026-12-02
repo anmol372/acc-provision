@@ -1,0 +1,268 @@
+name: ACC post-release recovery rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acc-test-0.0.20261201.2
+  queue: max
+
+env:
+  RELEASE_TAG: '0.0.20261201.2'
+  PACKAGE_VERSION: '0.0.20261201.2.post1'
+  UPSTREAM_ID: '81c2369'
+  ACC_REHEARSAL_SOURCE: 072a20713a4fa46e5fd3ea9707488f0273ac3c32
+  CLI_REHEARSAL_SOURCE: fa68cae8c23f78dfde80f684dd191e586f538d79
+  CICD_COMMIT: 6d9f6b98c1dcc0d9fdfbbf6922ed2e72bc22abed
+  STATUS_REPOSITORY: https://github.com/noironetworks/test-cicd-status.git
+  STATUS_BRANCH: anmrasto/gha-rehearsal-0.0.20261201.2-post1-recovery
+  STATUS_SEED: effcc512c8d9d4662daeafc1eeddf41dd3e99760
+  EXPECTED_IMAGES: aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex
+  CI_ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
+
+jobs:
+  prepare:
+    name: Freeze package and status evidence
+    if: github.repository == 'anmol372/acc-provision' && github.ref == 'refs/heads/anmrasto/gha-rehearsal-20261119'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    outputs:
+      artifact: ${{ steps.artifact.outputs.name }}
+      attempt: ${{ steps.artifact.outputs.attempt }}
+    steps:
+      - name: Check out the workflow at the event commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out the reviewed ACC source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.ACC_REHEARSAL_SOURCE }}
+          path: acc-source
+          persist-credentials: false
+
+      - name: Check out the reviewed acikubectl source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: anmol372/aci-containers
+          ref: ${{ env.CLI_REHEARSAL_SOURCE }}
+          path: aci-source
+          persist-credentials: false
+
+      - name: Check out the exact CICD candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: noironetworks/cicd
+          ref: ${{ env.CICD_COMMIT }}
+          path: cicd
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.10'
+          cache: false
+
+      - name: Prepare the original archive and package-only bundle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(git -C acc-source rev-parse HEAD)" == "$ACC_REHEARSAL_SOURCE" ]]
+          [[ "$(git -C aci-source rev-parse HEAD)" == "$CLI_REHEARSAL_SOURCE" ]]
+          [[ "$(git -C cicd rev-parse HEAD)" == "$CICD_COMMIT" ]]
+          checkout="$RUNNER_TEMP/post-test-status"
+          git -c credential.helper= clone --quiet --depth=1 --single-branch --branch "$STATUS_BRANCH" "$STATUS_REPOSITORY" "$checkout"
+          [[ "$(git -C "$checkout" rev-parse HEAD)" == "$STATUS_SEED" ]]
+          python3 -m pip install 'PyYAML==6.0.2' 'twine==7.0.0'
+          mkdir -p "$CI_ARTIFACT_DIR/package"
+          make -C aci-source dist-static/acikubectl 2>&1 | tee "$CI_ARTIFACT_DIR/acikubectl-build.log"
+          cp aci-source/dist-static/acikubectl acc-source/provision/bin/acikubectl
+
+          python3 - "$CI_ARTIFACT_DIR/route.json" "$PACKAGE_VERSION" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          path, version = sys.argv[1:]
+          route = {"mode": "production", "stream": "post", "version": version, "index": "testpypi", "rehearsal": True}
+          Path(path).write_text(json.dumps(route) + "\n")
+          PY
+          python3 .github/scripts/prepare-acc-package.py --repo acc-source \
+            --route "$CI_ARTIFACT_DIR/route.json" --release-tag "$RELEASE_TAG" --upstream-id "$UPSTREAM_ID" \
+            --artifact-dir "$CI_ARTIFACT_DIR/package" --output "$CI_ARTIFACT_DIR/package-build.json"
+          archive="$CI_ARTIFACT_DIR/package/acc_provision-$PACKAGE_VERSION.tar.gz"
+          python3 -m twine check "$archive"
+          python3 cicd/travis/release_policy.py package-manifest --artifact "$archive" --name acc-provision \
+            --version "$PACKAGE_VERSION" --index testpypi --source-sha "$ACC_REHEARSAL_SOURCE" \
+            --aci-source-sha "$CLI_REHEARSAL_SOURCE" --cicd-commit "$CICD_COMMIT" \
+            --output "$CI_ARTIFACT_DIR/package-manifest.json"
+          python3 cicd/travis/ci_evidence.py prepare-package --bundle "$CI_ARTIFACT_DIR/status-bundle" \
+            --mode release --release-tag "$RELEASE_TAG" --trigger-tag "$PACKAGE_VERSION" --upstream-id "$UPSTREAM_ID" \
+            --source-sha "$ACC_REHEARSAL_SOURCE" --source-repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" --run-number "$GITHUB_RUN_NUMBER" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --status-checkout "$checkout" \
+            --artifact "$archive" --version "$PACKAGE_VERSION" \
+            --registry "https://test.pypi.org/project/acc-provision/$PACKAGE_VERSION/#files" \
+            --build-log "$CI_ARTIFACT_DIR/acikubectl-build.log"
+          jq -e --arg images "$EXPECTED_IMAGES" '.package_only == true and .kind == "package" and .records == []
+            and (.existing_images.names | sort) == ($images | split(",") | sort)' "$CI_ARTIFACT_DIR/status-bundle/manifest.json"
+
+      - name: Retain the frozen preparation for failed-job reruns
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: acc-post-frozen-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record the successful preparation attempt
+        id: artifact
+        shell: bash
+        run: |
+          printf 'name=acc-post-frozen-%s-%s\nattempt=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish and recover the exact retained package
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    environment: gha-rehearsal
+    env:
+      PREPARED_ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+    steps:
+      - name: Verify the rehearsal gate and status seed before credentials
+        shell: bash
+        env:
+          ENABLE_PUBLISH: ${{ vars.REHEARSAL_ENABLE_PUBLISH }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_REPOSITORY" == anmol372/acc-provision && "$GITHUB_REF" == refs/heads/anmrasto/gha-rehearsal-20261119 ]]
+          [[ "$ENABLE_PUBLISH" == true && "$PREPARED_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 || "$GITHUB_RUN_ATTEMPT" == 2 ]]
+          checkout="$RUNNER_TEMP/post-test-status"
+          git -c credential.helper= clone --quiet --depth=1 --single-branch --branch "$STATUS_BRANCH" "$STATUS_REPOSITORY" "$checkout"
+          [[ "$(git -C "$checkout" rev-parse HEAD)" == "$STATUS_SEED" ]]
+          printf 'STATUS_CHECKOUT=%s\n' "$checkout" >> "$GITHUB_ENV"
+
+      - name: Check out the exact CICD candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: noironetworks/cicd
+          ref: ${{ env.CICD_COMMIT }}
+          path: cicd
+          persist-credentials: false
+
+      - name: Download the frozen preparation
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: ci-artifacts
+
+      - name: Verify retained bytes and provenance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(git -C cicd rev-parse HEAD)" == "$CICD_COMMIT" ]]
+          python3 -m pip install 'PyYAML==6.0.2' 'twine==7.0.0'
+          archive="$CI_ARTIFACT_DIR/package/acc_provision-$PACKAGE_VERSION.tar.gz"
+          manifest="$CI_ARTIFACT_DIR/package-manifest.json"
+          python3 - "$archive" "$manifest" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "cicd/travis")
+          from ci_evidence import validate_bundle
+          from release_policy import validate_manifest
+
+          archive, manifest_path = sys.argv[1:]
+          env = os.environ
+          package = validate_manifest(json.loads(Path(manifest_path).read_text()), archive)
+          bundle, _ = validate_bundle(Path(env["CI_ARTIFACT_DIR"]) / "status-bundle")
+          expected = {"index": "testpypi", "version": env["PACKAGE_VERSION"], "source_sha": env["ACC_REHEARSAL_SOURCE"],
+                      "aci_source_sha": env["CLI_REHEARSAL_SOURCE"], "cicd_commit": env["CICD_COMMIT"]}
+          if (any(package[key] != value for key, value in expected.items())
+                  or package["sha256"] != bundle["package_artifact"]["sha256"]
+                  or bundle["run"]["attempt"] != env["PREPARED_ATTEMPT"]
+                  or bundle["package_only"] is not True or bundle["records"]):
+              raise SystemExit("Frozen package identity or package-only evidence changed")
+          PY
+          printf 'PACKAGE_ARCHIVE=%s\n' "$archive" >> "$GITHUB_ENV"
+
+      - name: Upload once or verify the existing exact archive
+        shell: bash
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ github.run_attempt == 1 && secrets.TEST_PYPI_PASS || '' }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "$GITHUB_RUN_ATTEMPT" == 2 ]]; then
+            [[ -z "$TWINE_PASSWORD" ]]
+          fi
+          python3 cicd/travis/release_policy.py upload --manifest "$CI_ARTIFACT_DIR/package-manifest.json" \
+            --artifact "$PACKAGE_ARCHIVE" --receipt "$CI_ARTIFACT_DIR/upload-receipt.json"
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then expected_reuse=false; else expected_reuse=true; fi
+          jq -e --argjson reused "$expected_reuse" \
+            '.verified == true and .reused_existing == $reused' "$CI_ARTIFACT_DIR/upload-receipt.json"
+
+      - name: Verify the package-only guard without an upload receipt
+        if: github.run_attempt == 1
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mv "$CI_ARTIFACT_DIR/upload-receipt.json" "$CI_ARTIFACT_DIR/verified-withheld-receipt.json"
+          if python3 cicd/travis/ci_evidence.py package-status-route --status-checkout "$STATUS_CHECKOUT" \
+            --mode release --release-tag "$RELEASE_TAG" --index testpypi --version "$PACKAGE_VERSION" \
+            --output "$CI_ARTIFACT_DIR/status-route.json" 2>"$CI_ARTIFACT_DIR/expected-no-receipt.log"; then
+            echo "::error::Package routing unexpectedly accepted a post release without a receipt"
+            exit 2
+          fi
+          [[ ! -e "$CI_ARTIFACT_DIR/status-route.json" ]]
+          cat "$CI_ARTIFACT_DIR/expected-no-receipt.log"
+          grep -Fx 'Evidence error: package-only update requires a verified upload receipt' "$CI_ARTIFACT_DIR/expected-no-receipt.log"
+          printf 'TestPyPI verified the upload. Receipt deliberately withheld. No status route was selected.\n' >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Expected rehearsal interruption after the verified TestPyPI upload"
+          exit 1
+
+      - name: Verify recovery chooses package-only status
+        if: github.run_attempt == 2
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 cicd/travis/ci_evidence.py package-status-route --status-checkout "$STATUS_CHECKOUT" \
+            --mode release --release-tag "$RELEASE_TAG" --index testpypi --version "$PACKAGE_VERSION" \
+            --receipt "$CI_ARTIFACT_DIR/upload-receipt.json" --output "$CI_ARTIFACT_DIR/status-route.json"
+          jq -e '.kind == "package"' "$CI_ARTIFACT_DIR/status-route.json"
+
+      - name: Publish only to the isolated test status ref
+        if: github.run_attempt == 2
+        shell: bash
+        env:
+          TRAVIS_TAGGER: ${{ secrets.TEST_CICD_STATUS_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          python3 cicd/travis/ci_evidence.py publish --bundle "$CI_ARTIFACT_DIR/status-bundle" --expected-kind package \
+            --expected-release-tag "$RELEASE_TAG" --expected-stream "$RELEASE_TAG" --expected-source-repository "$GITHUB_REPOSITORY" \
+            --expected-source-sha "$ACC_REHEARSAL_SOURCE" --expected-cicd-sha "$CICD_COMMIT" --expected-images "$EXPECTED_IMAGES" \
+            --expected-run-id "$GITHUB_RUN_ID" --expected-run-attempt "$PREPARED_ATTEMPT" \
+            --repository "$STATUS_REPOSITORY" --branch "$STATUS_BRANCH" --receipt "$CI_ARTIFACT_DIR/upload-receipt.json"
+
+      - name: Retain receipts and routing evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: acc-post-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ci-artifacts/verified-withheld-receipt.json
+            ci-artifacts/expected-no-receipt.log
+            ci-artifacts/upload-receipt.json
+            ci-artifacts/status-route.json
+          if-no-files-found: ignore
+          retention-days: 14
