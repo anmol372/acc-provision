@@ -267,7 +267,7 @@ jobs:
       STATUS_STREAM: ${{ needs.resolve.outputs.status-stream }}
       PACKAGE_VERSION: ${{ needs.resolve.outputs.package-version }}
       STATUS_REPOSITORY: https://github.com/noironetworks/test-cicd-status.git
-      STATUS_BRANCH: main
+      STATUS_BRANCH: anmrasto/gha-mmr-full-20261203
     steps:
       - name: Recheck current environment approvals
         shell: bash
