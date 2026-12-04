@@ -39,6 +39,7 @@ concurrency:
 env:
   CI_REHEARSAL: '1'
   CI_ARTIFACT_DIR: ${{ github.workspace }}/ci-artifacts
+  REHEARSAL_RELEASE: "0.0.20261203.31"
   UPSTREAM_ID: "81c2369"
   TWINE_VERSION: '7.0.0'
   IMAGES: aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch,opflex
@@ -82,6 +83,9 @@ jobs:
           OPERATION: ${{ inputs.operation }}
         run: |
           set -Eeuo pipefail
+          [[ "$RELEASE" == "$REHEARSAL_RELEASE" ]] || {
+            echo "::error::Expected the approved rehearsal release $REHEARSAL_RELEASE"; exit 1;
+          }
           if [[ "$OPERATION" == refresh-image-status && "$ENABLE_PUBLISH" != true ]]; then
             echo "::error::Refreshing rehearsal image status requires REHEARSAL_ENABLE_PUBLISH=true"; exit 1;
           fi
@@ -263,7 +267,7 @@ jobs:
       STATUS_STREAM: ${{ needs.resolve.outputs.status-stream }}
       PACKAGE_VERSION: ${{ needs.resolve.outputs.package-version }}
       STATUS_REPOSITORY: https://github.com/noironetworks/test-cicd-status.git
-      STATUS_BRANCH: anmrasto/gha-rehearsal-${{ inputs.test_version }}
+      STATUS_BRANCH: main
     steps:
       - name: Recheck current environment approvals
         shell: bash
